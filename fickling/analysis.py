@@ -8,8 +8,10 @@ from collections.abc import Iterable, Iterator
 from enum import Enum
 from typing import ClassVar
 
+from fickling.evidence import EvidenceTracker, SourceRange, get_occurrence_id
 from fickling.exception import ResourceExhaustionError
 from fickling.fickle import (
+    ASTProperties,
     BUILTIN_MODULE_NAMES,
     SAFE_BUILTINS,
     BinGet,
@@ -44,13 +46,84 @@ class AnalyzerMeta(type):
 
 
 class AnalysisContext:
-    def __init__(self, pickled: Pickled):
+    def __init__(self, pickled: Pickled, evidence: bool = False):
         self.pickled: Pickled = pickled
-        self.reported_shortened_code: set[str] = set()
+        self.evidence_enabled: bool = evidence
+        self.evidence: EvidenceTracker | None = None
+        self._evidence_properties: ASTProperties | None = None
+        self.reported_shortened_code: set[object] = set()
         self.previous_results: list[AnalysisResult] = []
         self.results_by_analysis: dict[type[Analysis], list[AnalysisResult]] = defaultdict(list)
+        self.current_analysis: str | None = None
+
+    @property
+    def properties(self):
+        """AST properties used by rule analyses.
+
+        In evidence mode this runs the instrumented interpreter and uses its
+        annotated AST, so node occurrence ids match the provenance report.  If
+        that run cannot produce an AST, fall back to Pickled's normal cached
+        interpretation and preserve existing malformed-input behavior.
+        """
+        if self._evidence_properties is not None:
+            return self._evidence_properties
+        if self.evidence_enabled:
+            try:
+                interpreter = self.pickled.run_evidence_interpreter()
+                self.evidence = interpreter.evidence
+                properties = ASTProperties()
+                properties.visit(self.pickled.ast)
+                self._evidence_properties = properties
+                return properties
+            except Exception:
+                # Provenance is best-effort.  Fall back to the normal AST path so
+                # evidence mode cannot weaken or interrupt security reporting.
+                self.evidence = None
+        self._evidence_properties = self.pickled.properties
+        return self._evidence_properties
+
+    def evidence_for_node(self, node) -> dict | None:
+        if not self.evidence_enabled or self.evidence is None:
+            return None
+        return self.evidence.evidence_for_node(node, expand=True)
+
+    def location_for_node(self, node) -> dict | None:
+        occurrence_id = get_occurrence_id(node)
+        if occurrence_id is None or self.evidence is None:
+            return None
+        occurrence = self.evidence.occurrences.get(occurrence_id)
+        return None if occurrence is None else occurrence.location_dict()
+
+    def occurrence_key(self, node) -> str | None:
+        if not self.evidence_enabled or self.evidence is None:
+            return None
+        occurrence_id = get_occurrence_id(node)
+        return occurrence_id if occurrence_id in self.evidence.occurrences else None
+
+    def make_result(
+        self,
+        severity: Severity,
+        message: str | None = None,
+        analysis_name: str | None = None,
+        trigger: str | None = None,
+        *,
+        node=None,
+    ) -> AnalysisResult:
+        evidence = self.evidence_for_node(node) if node is not None else None
+        location = self.location_for_node(node) if node is not None else None
+        occurrence_id = get_occurrence_id(node) if node is not None else None
+        return AnalysisResult(
+            severity,
+            message,
+            analysis_name,
+            trigger,
+            evidence=evidence,
+            location=location,
+            occurrence_id=occurrence_id if location is not None else None,
+        )
 
     def analyze(self, analysis: Analysis) -> list[AnalysisResult]:
+        self.current_analysis = type(analysis).__name__
         try:
             results = list(analysis.analyze(self))
         except ResourceExhaustionError as e:
@@ -83,7 +156,12 @@ class AnalysisContext:
 
     @property
     def results(self) -> AnalysisResults:
-        return AnalysisResults(pickled=self.pickled, results=self.previous_results)
+        return AnalysisResults(
+            pickled=self.pickled,
+            results=self.previous_results,
+            evidence_enabled=self.evidence_enabled,
+            evidence=self.evidence,
+        )
 
     def shorten_code(self, ast_node) -> str:
         """Return a short, human-readable form of an AST node for use in
@@ -96,22 +174,37 @@ class AnalysisContext:
                 return f"{code[:cutoff].strip()}(...)"
         return code
 
-    def mark_reported(self, shortened: str) -> bool:
-        """Mark a shortened code fragment as reported. Returns True if
-        this was the first mark, False if a prior call already marked it.
+    def mark_reported(self, shortened: str, occurrence: str | None = None) -> bool:
+        """Mark a shortened code fragment as reported.
+
+        Evidence mode keys deduplication by both rendered code and the real
+        opcode occurrence.  Thus two byte-identical ``os.system`` reductions at
+        different offsets are both retained.  Without an occurrence, or when
+        evidence mode is off, the historical text-only key is preserved.
         """
-        if shortened in self.reported_shortened_code:
+        if not self.evidence_enabled:
+            # Byte-for-byte historical dedup behavior when evidence is off.
+            key: object = shortened
+        elif occurrence is not None:
+            # Scope by rule as well: two rules may both report one occurrence,
+            # while two occurrences with identical text must not collapse.
+            key = (self.current_analysis, shortened, occurrence)
+        else:
+            key = (self.current_analysis, shortened)
+        if key in self.reported_shortened_code:
             return False
-        self.reported_shortened_code.add(shortened)
+        self.reported_shortened_code.add(key)
         return True
 
 
 class Analyzer(metaclass=AnalyzerMeta):
-    def __init__(self, analyses: Iterable[Analysis]):
+    def __init__(self, analyses: Iterable[Analysis], evidence: bool = False):
         self.analyses: tuple[Analysis, ...] = tuple(analyses)
+        self.evidence: bool = evidence
 
-    def analyze(self, pickled: Pickled) -> AnalysisResults:
-        context = AnalysisContext(pickled=pickled)
+    def analyze(self, pickled: Pickled, evidence: bool | None = None) -> AnalysisResults:
+        enabled = self.evidence if evidence is None else evidence
+        context = AnalysisContext(pickled=pickled, evidence=enabled)
         for a in self.analyses:
             context.analyze(a)
         return context.results
@@ -155,11 +248,59 @@ class AnalysisResult:
         message: str | None = None,
         analysis_name: str | None = None,
         trigger: str | None = None,
+        *,
+        evidence: dict | None = None,
+        location: dict | None = None,
+        occurrence_id: str | None = None,
+        source_ranges: Iterable[tuple[int, int]] | None = None,
+        byte_ranges: Iterable[tuple[int, int]] | None = None,
     ):
         self.severity: Severity = severity
         self.message: str | None = message
         self.analysis_name: str | None = analysis_name
         self.trigger: str | None = trigger  # Field to store the trigger code fragment or artifact
+        self.evidence: dict | None = evidence
+        self.source_evidence: dict | None = evidence
+        self.byte_evidence: dict | None = evidence
+        self.provenance: dict | None = evidence
+        self.location: dict | None = location
+        self.occurrence_id: str | None = occurrence_id
+        explicit_ranges = source_ranges if source_ranges is not None else byte_ranges
+        if explicit_ranges is not None:
+            self.source_ranges: tuple[SourceRange, ...] = tuple(
+                r if isinstance(r, SourceRange) else SourceRange(int(r[0]), int(r[1]))
+                for r in explicit_ranges
+            )
+        elif evidence is not None:
+            self.source_ranges = tuple(
+                SourceRange(int(start), int(end))
+                for start, end in evidence.get("byte_ranges", [])
+            )
+        else:
+            self.source_ranges = ()
+        self.byte_ranges = self.source_ranges
+        self.ranges = self.source_ranges
+        self.evidence_ranges = self.source_ranges
+
+    def to_dict(self) -> dict:
+        result = {
+            "severity": self.severity.name,
+            "message": self.message,
+            "analysis_name": self.analysis_name,
+            "trigger": self.trigger,
+        }
+        if self.occurrence_id is not None:
+            result["occurrence_id"] = self.occurrence_id
+        if self.location is not None:
+            result["location"] = self.location
+        if self.evidence is not None:
+            result["evidence"] = self.evidence
+            result["source_evidence"] = self.evidence
+        if self.source_ranges:
+            ranges = [list(r) for r in self.source_ranges]
+            result["source_ranges"] = ranges
+            result["byte_ranges"] = ranges
+        return result
 
     def __lt__(self, other):
         return isinstance(other, AnalysisResult) and (
@@ -271,6 +412,7 @@ class ResourceExhaustionAnalysis(Analysis):
 
 class NonStandardImports(Analysis):
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
+        context.properties  # Initialize evidence-aware properties before Pickled caches them.
         sources = (
             (
                 context.pickled.non_standard_imports(),
@@ -291,12 +433,14 @@ class NonStandardImports(Analysis):
         for nodes, reason in sources:
             for node in nodes:
                 shortened = context.shorten_code(node)
-                if context.mark_reported(shortened):
-                    yield AnalysisResult(
+                occurrence = context.occurrence_key(node)
+                if context.mark_reported(shortened, occurrence):
+                    yield context.make_result(
                         Severity.LIKELY_UNSAFE,
                         f"`{shortened}` {reason}",
                         "NonStandardImports",
                         trigger=shortened,
+                        node=node,
                     )
 
 
@@ -358,7 +502,7 @@ class UnsafeImportsML(Analysis):
     }
 
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
-        for node in context.pickled.properties.imports:
+        for node in context.properties.imports:
             shortened = context.shorten_code(node)
             if isinstance(node, ImportFrom):
                 modules = [node.module] if node.module else []
@@ -374,40 +518,44 @@ class UnsafeImportsML(Analysis):
                         for n in node.names:
                             if n.name not in SAFE_BUILTINS:
                                 risk_info = self.UNSAFE_MODULES[module_name]
-                                yield AnalysisResult(
+                                yield context.make_result(
                                     Severity.LIKELY_OVERTLY_MALICIOUS,
                                     f"`{shortened}` imports `{n.name}` from `{module_name}` "
                                     f"which can execute arbitrary code. {risk_info}",
                                     "UnsafeImportsML",
                                     trigger=shortened,
+                                    node=node,
                                 )
                     else:
                         # All other unsafe modules are fully blocked
                         risk_info = self.UNSAFE_MODULES[module_name]
-                        yield AnalysisResult(
+                        yield context.make_result(
                             Severity.LIKELY_OVERTLY_MALICIOUS,
                             f"`{shortened}` uses `{module_name}` that is indicative of a malicious pickle file. {risk_info}",
                             "UnsafeImportsML",
                             trigger=shortened,
+                            node=node,
                         )
             if isinstance(node, ImportFrom) and node.module in self.UNSAFE_IMPORTS:
                 for n in node.names:
                     if n.name in self.UNSAFE_IMPORTS[node.module]:
                         risk_info = self.UNSAFE_IMPORTS[node.module][n.name]
-                        yield AnalysisResult(
+                        yield context.make_result(
                             Severity.LIKELY_OVERTLY_MALICIOUS,
                             f"`{shortened}` imports `{n.name}` that is indicative of a malicious pickle file. {risk_info}",
                             "UnsafeImportsML",
                             trigger=shortened,
+                            node=node,
                         )
             # NOTE(boyan): Special case with eval?
             # Copy pasted from pickled.unsafe_imports() original implementation
             elif "eval" in (n.name for n in node.names):
-                yield AnalysisResult(
+                yield context.make_result(
                     Severity.LIKELY_OVERTLY_MALICIOUS,
                     f"`{shortened}` imports `eval` which can execute arbitrary code",
                     "UnsafeImportsML",
                     trigger=shortened,
+                    node=node,
                 )
 
 
@@ -415,47 +563,55 @@ class BadCalls(Analysis):
     BAD_CALLS: ClassVar[list[str]] = ["exec", "eval", "compile", "open"]
 
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
-        for node in context.pickled.properties.calls:
+        for node in context.properties.calls:
             shortened = context.shorten_code(node)
             if any(shortened.startswith(f"{c}(") for c in self.BAD_CALLS):
-                yield AnalysisResult(
+                yield context.make_result(
                     Severity.OVERTLY_MALICIOUS,
                     f"Call to `{shortened}` is almost certainly evidence of a malicious pickle file",
                     "OvertlyBadEval",
                     trigger=shortened,
+                    node=node,
                 )
 
 
 class OvertlyBadEvals(Analysis):
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
-        for node in context.pickled.properties.non_setstate_calls:
+        properties = context.properties
+        for node in properties.non_setstate_calls:
             if (
                 hasattr(node.func, "id")
-                and node.func.id in context.pickled.properties.likely_safe_imports
+                and node.func.id in properties.likely_safe_imports
             ):
                 # if the call is to a constructor of an object imported from the Python
                 # standard library, it's probably okay
                 continue
             shortened = context.shorten_code(node)
+            occurrence = context.occurrence_key(node)
             if any(shortened.startswith(prefix) for prefix in OVERTLY_BAD_CALL_PREFIXES):
-                # this is overtly bad, so record it and print it at the end
-                yield AnalysisResult(
+                # this is overtly bad, so record it and print it at the end.
+                # Do not text-deduplicate this branch: the same text at two byte
+                # locations is two real malicious occurrences.
+                yield context.make_result(
                     Severity.OVERTLY_MALICIOUS,
                     f"Call to `{shortened}` is almost certainly evidence of a malicious pickle file",
                     "OvertlyBadEval",
                     trigger=shortened,
+                    node=node,
                 )
-            elif context.mark_reported(shortened):
-                yield AnalysisResult(
+            elif context.mark_reported(shortened, occurrence):
+                yield context.make_result(
                     Severity.LIKELY_UNSAFE,
                     f"Call to `{shortened}` can execute arbitrary code and is inherently unsafe",
                     "OvertlyBadEval",
                     trigger=shortened,
+                    node=node,
                 )
 
 
 class UnsafeImports(Analysis):
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
+        context.properties  # Ensure Pickled's cached AST is the annotated one in evidence mode.
         for node in context.pickled.unsafe_imports():
             if (
                 isinstance(node, ImportFrom)
@@ -464,11 +620,12 @@ class UnsafeImports(Analysis):
             ):
                 continue
             shortened = context.shorten_code(node)
-            yield AnalysisResult(
+            yield context.make_result(
                 Severity.LIKELY_OVERTLY_MALICIOUS,
                 f"`{shortened}` is suspicious and indicative of an overtly malicious pickle file",
                 "UnsafeImports",
                 trigger=shortened,
+                node=node,
             )
 
 
@@ -506,16 +663,17 @@ class ScannerDeactivation(Analysis):
     )
 
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
-        for node in context.pickled.properties.imports:
+        for node in context.properties.imports:
             module_name = self._get_top_level_module(node)
             if module_name and module_name in self.SCANNER_MODULES:
                 shortened = context.shorten_code(node)
-                yield AnalysisResult(
+                yield context.make_result(
                     Severity.OVERTLY_MALICIOUS,
                     f"`{shortened}` imports a pickle security scanning library; "
                     "this is an attempt to deactivate or interfere with security analysis",
                     "ScannerDeactivation",
                     trigger=shortened,
+                    node=node,
                 )
 
     @staticmethod
@@ -623,9 +781,17 @@ class ExpansionAttackAnalysis(Analysis):
 
 
 class AnalysisResults:
-    def __init__(self, pickled: Pickled, results: Iterable[AnalysisResult]):
+    def __init__(
+        self,
+        pickled: Pickled,
+        results: Iterable[AnalysisResult],
+        evidence_enabled: bool = False,
+        evidence: EvidenceTracker | None = None,
+    ):
         self.pickled: Pickled = pickled
         self.results: tuple[AnalysisResult, ...] = tuple(results)
+        self.evidence_enabled: bool = evidence_enabled
+        self.evidence: EvidenceTracker | None = evidence
 
     @property
     def severity(self) -> Severity:
@@ -649,9 +815,16 @@ class AnalysisResults:
 
     __str__ = to_string
 
-    def to_dict(self, verbosity: Severity = Severity.POSSIBLY_UNSAFE):
+    def to_dict(
+        self,
+        verbosity: Severity = Severity.POSSIBLY_UNSAFE,
+        *,
+        evidence: bool | None = None,
+        include_evidence: bool | None = None,
+        compact_graph: bool | None = None,
+    ):
         analysis_message = self.to_string(verbosity)
-        return {
+        data = {
             "severity": self.severity.name,
             "analysis": (
                 analysis_message
@@ -662,6 +835,32 @@ class AnalysisResults:
             ),
             "detailed_results": self.detailed_results(),
         }
+        include = self.evidence_enabled if evidence is None else evidence
+        if include_evidence is not None:
+            include = include_evidence
+        if include:
+            findings = [result.to_dict() for result in self.results if result.severity > Severity.LIKELY_SAFE]
+            data["findings"] = findings
+            # "results" is an intentionally obvious alias for consumers looking
+            # for one record per AnalysisResult occurrence.
+            data["results"] = findings
+            data["evidence"] = [item["evidence"] for item in findings if item.get("evidence")]
+            data["source_evidence"] = data["evidence"]
+            data["evidence_by_occurrence"] = {
+                item["occurrence_id"]: item["evidence"]
+                for item in findings
+                if item.get("occurrence_id") and item.get("evidence")
+            }
+            if (
+                compact_graph is not False
+                and self.evidence is not None
+                and hasattr(self.evidence, "compact_dict")
+            ):
+                # Default to retaining the compact history once per report.
+                # Callers can pass compact_graph=False when only expanded
+                # per-finding intervals are wanted.
+                data["evidence_graph"] = self.evidence.compact_dict()
+        return data
 
 
 def check_safety(
@@ -669,11 +868,22 @@ def check_safety(
     analyzer: Analyzer | None = None,
     verbosity: Severity = Severity.POSSIBLY_UNSAFE,
     json_output_path: str | None = None,
+    evidence: bool = False,
+    source_evidence: bool | None = None,
+    provenance: bool | None = None,
+    include_evidence: bool | None = None,
 ) -> AnalysisResults:
+    evidence_enabled = evidence or bool(
+        source_evidence or provenance or include_evidence
+    )
     if analyzer is None:
-        analyzer = Analyzer.default_instance
+        analyzer = (
+            Analyzer(Analysis.ALL, evidence=True)
+            if evidence_enabled
+            else Analyzer.default_instance
+        )
 
-    results = analyzer.analyze(pickled)
+    results = analyzer.analyze(pickled, evidence=True if evidence_enabled else None)
 
     if json_output_path:
         severity_data = results.to_dict(verbosity)

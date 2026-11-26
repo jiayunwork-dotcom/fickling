@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from argparse import ArgumentParser
 from ast import unparse
@@ -251,6 +252,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     parser.add_argument(
+        "--evidence",
+        "--source-evidence",
+        "--source-provenance",
+        "--provenance",
+        dest="evidence",
+        action="store_true",
+        help=(
+            "include byte-level source intervals for GLOBAL/STACK_GLOBAL imports "
+            "and REDUCE calls; intervals are left-closed/right-open offsets"
+        ),
+    )
+
+    parser.add_argument(
         "--trace",
         "-t",
         action="store_true",
@@ -361,11 +375,18 @@ def main(argv: list[str] | None = None) -> int:
         elif args.check_safety:
             was_safe = True
             for pickled in stacked_pickled:
-                safety_results = check_safety(pickled, json_output_path=args.json_output)
+                safety_results = check_safety(
+                    pickled,
+                    json_output_path=args.json_output,
+                    evidence=args.evidence,
+                )
 
                 # Print results if requested
                 if args.print_results:
                     print(safety_results.to_string())
+                    if args.evidence:
+                        evidence_report = safety_results.to_dict()
+                        print(json.dumps(evidence_report, indent=2))
 
                 if safety_results.severity > Severity.LIKELY_SAFE:
                     was_safe = False

@@ -294,13 +294,13 @@ class MLAllowlist(Analysis, register=False):
         self.allowlist = ML_ALLOWLIST
 
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
-        for node in context.pickled.properties.imports:
+        for node in context.properties.imports:
             shortened = context.shorten_code(node)
 
             if isinstance(node, ast.ImportFrom):
                 # from module import x
                 if node.module not in self.allowlist:
-                    yield AnalysisResult(
+                    yield context.make_result(
                         Severity.LIKELY_UNSAFE,
                         f"`{shortened}` imports a Python module outside of "
                         "the standard library that is not whitelisted; "
@@ -308,23 +308,25 @@ class MLAllowlist(Analysis, register=False):
                         "inherently unsafe",
                         "MLAllowlist",
                         trigger=shortened,
+                        node=node,
                     )
                 else:
                     for n in node.names:
                         if n.name not in self.allowlist[node.module]:
-                            yield AnalysisResult(
+                            yield context.make_result(
                                 Severity.LIKELY_UNSAFE,
                                 f"`{shortened}` imports the non-standard `{n.name}` that is not whitelisted as safe; "
                                 "this could execute arbitrary code and is "
                                 "inherently unsafe",
                                 "MLAllowlist",
                                 trigger=shortened,
+                                node=node,
                             )
             else:
                 # ast.Import: import x, y, z
                 for alias in node.names:
                     if alias.name not in self.allowlist:
-                        yield AnalysisResult(
+                        yield context.make_result(
                             Severity.LIKELY_UNSAFE,
                             f"`{shortened}` imports a Python module outside of "
                             "the standard library that is not whitelisted; "
@@ -332,6 +334,7 @@ class MLAllowlist(Analysis, register=False):
                             "inherently unsafe",
                             "MLAllowlist",
                             trigger=shortened,
+                            node=node,
                         )
 
 

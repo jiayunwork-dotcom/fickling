@@ -22,6 +22,11 @@ from typing import (
     overload,
 )
 
+from fickling.evidence import (
+    EvidenceTracker,
+    SourceRef,
+    attach_source_ref,
+)
 from fickling.exception import ExpansionAttackError, ResourceExhaustionError, WrongMethodError
 
 T = TypeVar("T")
@@ -50,6 +55,16 @@ class InterpreterLimits:
 
 # Default limits instance (frozen, so safe as a global singleton)
 DEFAULT_INTERPRETER_LIMITS = InterpreterLimits()
+
+# Provenance generation is an audit/export path, not the security decision
+# path.  It uses large finite caps so 1k/2k memo-reuse fixtures can complete,
+# while still avoiding truly unbounded memory growth.
+EVIDENCE_GENERATION_LIMITS = InterpreterLimits(
+    max_opcodes=10_000_000,
+    max_stack_depth=1_000_000,
+    max_memo_size=1_000_000,
+    max_get_ratio=10**12,
+)
 
 
 OpcodeSequence = MutableSequence["Opcode"]
@@ -866,10 +881,18 @@ FrameViolation = OpcodeCrossesFrame | FrameReopened
 
 
 class Pickled(OpcodeSequence):
-    def __init__(self, opcodes: Iterable[Opcode], has_invalid_opcode: bool = False):
+    def __init__(
+        self,
+        opcodes: Iterable[Opcode],
+        has_invalid_opcode: bool = False,
+        source_bytes: bytes | None = None,
+    ):
         self._opcodes: list[Opcode] = list(opcodes)
         self._ast: ast.Module | None = None
         self._properties: ASTProperties | None = None
+        # Original bytes when they are available. Byte intervals remain valid even
+        # when this is None; callers can still slice their own input buffer.
+        self.source_bytes: bytes | None = source_bytes
         # Whether the pickled sequence was interrupted because of
         # an invalid opcode
         self._has_invalid_opcode: bool = has_invalid_opcode
@@ -1334,7 +1357,16 @@ class Pickled(OpcodeSequence):
             then raises a decode error exception
         """
 
+        raw_source = bytes(pickled) if isinstance(pickled, bytes | bytearray | memoryview) else None
         pickled = Pickled.make_stream(pickled)
+        if raw_source is None:
+            # BytesIO-like inputs can expose the complete original buffer.
+            getvalue = getattr(pickled, "getvalue", None)
+            if callable(getvalue):
+                try:
+                    raw_source = bytes(getvalue())
+                except Exception:
+                    raw_source = None
         first_pos = pickled.tell()
         opcodes: List[Opcode] = []
         has_invalid_opcode = False
@@ -1386,7 +1418,11 @@ class Pickled(OpcodeSequence):
                 pickled.seek(last_pos)
         else:
             pickled.seek(first_pos)
-        return Pickled(opcodes, has_invalid_opcode=has_invalid_opcode)
+        return Pickled(
+            opcodes,
+            has_invalid_opcode=has_invalid_opcode,
+            source_bytes=raw_source,
+        )
 
     @property
     def properties(self) -> ASTProperties:
@@ -1474,6 +1510,28 @@ on the Pickled object instead"""
                 self._ast = ast.Module(body=[], type_ignores=[])
         return self._ast
 
+    def run_evidence_interpreter(
+        self, limits: InterpreterLimits | None = None
+    ) -> Interpreter:
+        """Run the opt-in provenance interpreter and use its annotated AST.
+
+        The run is symbolic and has the same no-deserialization guarantee as the
+        normal interpreter.  Exceptions are left to the caller so analysis can
+        preserve its existing malformed/resource-exhaustion handling.
+        """
+        interpreter = Interpreter(self, evidence=True, limits=limits)
+        module = interpreter.to_ast()
+        self._ast = module
+        self._properties = None
+        self._has_cycles = interpreter._has_cycle
+        return interpreter
+
+    def source_evidence(
+        self, limits: InterpreterLimits | None = EVIDENCE_GENERATION_LIMITS
+    ) -> EvidenceTracker:
+        """Run the symbolic interpreter and return its byte provenance tracker."""
+        return self.run_evidence_interpreter(limits).evidence
+
     @property
     def has_cycles(self) -> bool:
         """Check if the pickle contains cyclic references."""
@@ -1488,6 +1546,10 @@ on the Pickled object instead"""
 class Stack(GenericSequence, Generic[T]):
     def __init__(self, initial_value: Iterable[T] = ()):
         self._stack: List[T] = list(initial_value)
+        # Parallel provenance slots. ``None`` means "not tracked yet"; the
+        # evidence pass fills these immediately after every opcode.
+        self.sources: list[SourceRef | None] = [None for _ in self._stack]
+        self.popped: list[tuple[T, SourceRef | None]] = []
         self.opcode: Opcode | None = None
 
     @overload
@@ -1504,15 +1566,41 @@ class Stack(GenericSequence, Generic[T]):
     def __len__(self) -> int:
         return len(self._stack)
 
+    def begin_step(self) -> None:
+        self.popped.clear()
+
+    def _normalized_index(self, i: int) -> int:
+        if i < 0:
+            i += len(self._stack)
+        if not 0 <= i < len(self._stack):
+            raise IndexError("stack source index out of range")
+        return i
+
+    def source_at(self, i: int) -> SourceRef | None:
+        return self.sources[self._normalized_index(i)]
+
+    def set_source(self, i: int, source: SourceRef | None) -> None:
+        index = self._normalized_index(i)
+        self.sources[index] = source
+        obj = self._stack[index]
+        if isinstance(obj, ast.AST):
+            attach_source_ref(obj, source)
+
     def pop(self):
         if not self._stack:
             if self.opcode is None:
                 raise IndexError("Stack is empty")
             raise IndexError(f"Opcode {self.opcode!s} attempted to pop from an empty stack")
-        return self._stack.pop()
+        obj = self._stack.pop()
+        source = self.sources.pop()
+        self.popped.append((obj, source))
+        return obj
 
-    def push(self, obj: T):
+    def push(self, obj: T, source: SourceRef | None = None):
         self._stack.append(obj)
+        self.sources.append(source)
+        if isinstance(obj, ast.AST):
+            attach_source_ref(obj, source)
 
     append = push
 
@@ -1559,7 +1647,11 @@ class Interpreter:
         first_variable_id: int = 0,
         result_variable: str = "result",
         limits: InterpreterLimits | None = None,
+        evidence: bool | EvidenceTracker = False,
+        source_evidence: bool | EvidenceTracker | None = None,
+        provenance: bool | EvidenceTracker | None = None,
     ):
+        evidence = evidence or source_evidence or provenance
         self.pickled: Pickled = pickled
         self.memory: dict[int, ast.expr] = {}
         self.stack: Stack[ast.expr | MarkObject] = Stack()
@@ -1569,6 +1661,12 @@ class Interpreter:
         self._var_counter: int = first_variable_id
         self._opcodes: Iterator[Opcode] = iter(pickled)
         self._has_cycle: bool = False
+        if isinstance(evidence, EvidenceTracker):
+            self.evidence: EvidenceTracker | None = evidence
+        elif evidence:
+            self.evidence = EvidenceTracker(pickled)
+        else:
+            self.evidence = None
 
         # Resource limits and tracking for DoS protection
         self.limits: InterpreterLimits = limits or DEFAULT_INTERPRETER_LIMITS
@@ -1648,10 +1746,301 @@ class Interpreter:
             self._module = ast.Module(list(self.module_body), type_ignores=[])
             raise StopIteration()
         self._opcode_count += 1
+        opcode_index = self._opcode_count - 1
         self.stack.opcode = opcode
+        self.stack.begin_step()
+        if self.evidence is not None:
+            self.evidence.begin_opcode(opcode_index)
+        body_len_before = len(self.module_body)
         opcode.run(self)
+        if self.evidence is not None:
+            self._record_evidence_after_opcode(opcode, opcode_index, body_len_before)
         self._check_limits()
         return opcode
+
+    def _evidence_popped_refs(self) -> list[SourceRef | None]:
+        return [source for _, source in self.stack.popped]
+
+    def _evidence_special_pre_stack(self, opcode: Opcode) -> None:
+        ev = self.evidence
+        if ev is None:
+            return
+
+        if isinstance(opcode, Dup):
+            if len(self.stack) >= 2:
+                ref = self.stack.source_at(-2)
+                self.stack.set_source(-1, ref)
+            return
+
+        if isinstance(opcode, Get):
+            key = opcode.memo_id
+            self.stack.set_source(-1, ev.record_get(opcode, key))
+            return
+        if isinstance(opcode, BinGet | LongBinGet):
+            self.stack.set_source(-1, ev.record_get(opcode, int(opcode.arg)))
+            return
+
+        if isinstance(opcode, Append):
+            value_ref = self.stack.popped[0][1] if self.stack.popped else None
+            target = self.stack.source_at(-1)
+            self.stack.set_source(
+                -1, ev.add_mutation(opcode, target, operands=[value_ref], detail="APPEND")
+            )
+            return
+
+        if isinstance(opcode, Appends | AddItems):
+            operands = [
+                source
+                for obj, source in self.stack.popped
+                if source is not None and not isinstance(obj, MarkObject)
+            ]
+            target = self.stack.source_at(-1)
+            self.stack.set_source(
+                -1, ev.add_mutation(opcode, target, operands=operands, detail=opcode.info.name)
+            )
+            return
+
+        if isinstance(opcode, SetItem):
+            # POP order is value, key, dict.
+            value_ref = self.stack.popped[0][1] if len(self.stack.popped) > 0 else None
+            key_ref = self.stack.popped[1][1] if len(self.stack.popped) > 1 else None
+            target = self.stack.popped[2][1] if len(self.stack.popped) > 2 else None
+            self.stack.set_source(
+                -1,
+                ev.add_mutation(
+                    opcode, target, operands=[key_ref, value_ref], detail="SETITEM"
+                ),
+            )
+            return
+
+        if isinstance(opcode, SetItems):
+            target = self.stack.popped[-1][1] if self.stack.popped else None
+            operands = [
+                source
+                for obj, source in self.stack.popped[:-1]
+                if source is not None and not isinstance(obj, MarkObject)
+            ]
+            self.stack.set_source(
+                -1,
+                ev.add_mutation(opcode, target, operands=operands, detail="SETITEMS"),
+            )
+            return
+
+        if isinstance(opcode, Build):
+            # POP order is state/argument, object.
+            state_ref = self.stack.popped[0][1] if len(self.stack.popped) > 0 else None
+            target = self.stack.popped[1][1] if len(self.stack.popped) > 1 else None
+            self.stack.set_source(
+                -1,
+                ev.add_mutation(opcode, target, operands=[state_ref], detail="__setstate__"),
+            )
+
+    def _ensure_stack_sources(self, opcode: Opcode) -> None:
+        ev = self.evidence
+        if ev is None:
+            return
+        popped_refs = self._evidence_popped_refs()
+        mutable_constructors = (EmptyList, EmptyDict, EmptySet, List, Dict)
+        for i in range(len(self.stack.sources)):
+            if self.stack.sources[i] is not None:
+                continue
+            obj = self.stack[i]
+            if isinstance(obj, MarkObject):
+                continue
+            if isinstance(opcode, ConstantOpcode):
+                ref = ev.atomic_ref(opcode)
+            else:
+                ref = ev.construction_ref(
+                    opcode,
+                    mutable=isinstance(opcode, mutable_constructors),
+                    parents=popped_refs,
+                )
+            self.stack.set_source(i, ref)
+
+    def _evidence_record_memo_put(self, opcode: Opcode) -> None:
+        ev = self.evidence
+        if ev is None:
+            return
+        if isinstance(opcode, Put | BinPut | LongBinPut):
+            key = int(opcode.arg)
+            if len(self.stack):
+                bound_ref = ev.record_put(opcode, key, self.stack.source_at(-1))
+                self.stack.set_source(-1, bound_ref)
+        elif isinstance(opcode, Memoize):
+            key = len(self.memory) - 1
+            if len(self.stack):
+                bound_ref = ev.record_put(opcode, key, self.stack.source_at(-1))
+                self.stack.set_source(-1, bound_ref)
+
+    def _evidence_tuple_element_refs(self, opcode: Opcode) -> None:
+        if not isinstance(opcode, Tuple | TupleOne | TupleTwo | TupleThree):
+            return
+        tuple_node = self.stack[-1]
+        if not isinstance(tuple_node, ast.Tuple):
+            return
+        if isinstance(opcode, Tuple):
+            # POP order is top-of-stack down to the element just above MARK.
+            refs = [
+                source
+                for obj, source in reversed(self.stack.popped)
+                if not isinstance(obj, MarkObject)
+            ]
+        elif isinstance(opcode, TupleOne):
+            refs = [self.stack.popped[0][1]] if self.stack.popped else []
+        elif isinstance(opcode, TupleTwo):
+            refs = [
+                self.stack.popped[1][1] if len(self.stack.popped) > 1 else None,
+                self.stack.popped[0][1] if self.stack.popped else None,
+            ]
+        else:
+            refs = [
+                self.stack.popped[2][1] if len(self.stack.popped) > 2 else None,
+                self.stack.popped[1][1] if len(self.stack.popped) > 1 else None,
+                self.stack.popped[0][1] if self.stack.popped else None,
+            ]
+        tuple_node._fickling_element_refs = tuple(refs)  # type: ignore[attr-defined]
+
+    def _evidence_import_occurrence(self, opcode: Opcode, body_len_before: int) -> None:
+        ev = self.evidence
+        if ev is None:
+            return
+        import_node = self.module_body[-1] if len(self.module_body) > body_len_before else None
+        if not isinstance(import_node, ast.ImportFrom):
+            import_node = next(
+                (
+                    node
+                    for stmt in self.module_body[body_len_before:]
+                    for node in ast.walk(stmt)
+                    if isinstance(node, ast.ImportFrom)
+                ),
+                None,
+            )
+        if import_node is None:
+            return
+
+        if isinstance(opcode, Global | Inst):
+            span = ev.opcode_span(opcode)
+            field_ranges = ev.value_ranges_for(opcode, span)
+            field_ids: list[int] = []
+            roles = ("module", "attribute")
+            for role, value_range in zip(roles, field_ranges):
+                field_ids.append(
+                    ev.store.add(
+                        "import_field",
+                        detail=role,
+                        value_ranges=(value_range,),
+                        opcode_index=ev._opcode_index,
+                        opcode=type(opcode).__name__,
+                    )
+                )
+            inputs = tuple((role, [field_id]) for role, field_id in zip(roles, field_ids))
+            occurrence = ev.record_occurrence(
+                kind="import",
+                opcode=opcode,
+                roots=field_ids,
+                inputs=inputs,
+                node=import_node,
+            )
+        elif isinstance(opcode, StackGlobal):
+            attr_ref = self.stack.popped[0][1] if self.stack.popped else None
+            module_ref = self.stack.popped[1][1] if len(self.stack.popped) > 1 else None
+            occurrence = ev.record_occurrence(
+                kind="import",
+                opcode=opcode,
+                roots=[module_ref, attr_ref],
+                inputs=(("module", [module_ref]), ("attribute", [attr_ref])),
+                node=import_node,
+            )
+        else:
+            occurrence = ev.record_occurrence(
+                kind="import", opcode=opcode, roots=[], node=import_node
+            )
+
+        if len(self.stack):
+            self.stack.set_source(-1, SourceRef(occurrence.provenance_id))
+
+    def _evidence_reduce_occurrence(self, opcode: Opcode, body_len_before: int) -> None:
+        ev = self.evidence
+        if ev is None or not isinstance(opcode, Reduce):
+            return
+        args_obj = self.stack.popped[0][0] if self.stack.popped else None
+        args_ref = self.stack.popped[0][1] if self.stack.popped else None
+        func_ref = self.stack.popped[1][1] if len(self.stack.popped) > 1 else None
+        call_node: ast.Call | None = None
+        for stmt in self.module_body[body_len_before:]:
+            if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+                call_node = stmt.value
+                break
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Call):
+                    call_node = node
+                    break
+            if call_node is not None:
+                break
+        if call_node is None:
+            return
+
+        inputs: list[tuple[str, list[SourceRef | None]]] = [("callable", [func_ref])]
+        element_refs = getattr(args_obj, "_fickling_element_refs", None)
+        if element_refs:
+            for i, element_ref in enumerate(element_refs):
+                inputs.append((f"argument[{i}]", [element_ref]))
+        else:
+            inputs.append(("arguments", [args_ref]))
+        occurrence = ev.record_occurrence(
+            kind="call",
+            opcode=opcode,
+            roots=[func_ref, args_ref],
+            inputs=inputs,
+            node=call_node,
+        )
+        if len(self.stack):
+            self.stack.set_source(-1, SourceRef(occurrence.provenance_id))
+
+    def _ensure_statement_occurrences(self, opcode: Opcode, body_len_before: int) -> None:
+        ev = self.evidence
+        if ev is None:
+            return
+        seen: set[int] = set()
+        for stmt in self.module_body[body_len_before:]:
+            pending = [stmt]
+            while pending:
+                node = pending.pop()
+                node_id = id(node)
+                if node_id in seen:
+                    continue
+                seen.add(node_id)
+                if isinstance(node, ast.ImportFrom) and not getattr(
+                    node, "_fickling_occurrence_id", None
+                ):
+                    ev.record_occurrence(kind="import", opcode=opcode, roots=[], node=node)
+                elif isinstance(node, ast.Call) and not getattr(
+                    node, "_fickling_occurrence_id", None
+                ):
+                    roots = []
+                    func_ref = getattr(node.func, "_fickling_source_ref", None)
+                    if func_ref is not None:
+                        roots.append(func_ref)
+                    for arg in node.args:
+                        ref = getattr(arg, "_fickling_source_ref", None)
+                        if ref is not None:
+                            roots.append(ref)
+                    ev.record_occurrence(kind="call", opcode=opcode, roots=roots, node=node)
+                for child in ast.iter_child_nodes(node):
+                    pending.append(child)
+
+    def _record_evidence_after_opcode(
+        self, opcode: Opcode, opcode_index: int, body_len_before: int
+    ) -> None:
+        if self.evidence is None:
+            return
+        self._evidence_special_pre_stack(opcode)
+        self._ensure_stack_sources(opcode)
+        self._evidence_record_memo_put(opcode)
+        self._evidence_tuple_element_refs(opcode)
+        self._evidence_import_occurrence(opcode, body_len_before)
+        self._evidence_reduce_occurrence(opcode, body_len_before)
+        self._ensure_statement_occurrences(opcode, body_len_before)
 
     def _check_limits(self) -> None:
         """Check resource limits and raise if exceeded."""

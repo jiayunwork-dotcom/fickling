@@ -214,6 +214,46 @@ AABfbW9kdWxlc3E2aAopUnE3WAUAAABfa2V5c3E4fXE5aANOc3VidS4="""
         self.assertTrue(dict_value_cycle.has_cycles)
         self.assertEqual("result = {'self': {...}}", unparse(dict_value_cycle.ast))
 
+    def test_evidence_for_shared_and_cyclic_fixtures(self):
+        """Source evidence must survive the shared/cycle fixtures above."""
+        cyclic_list = Pickled(
+            [
+                Proto(2),
+                EmptyList(),
+                Memoize(),
+                Get(0),
+                Append(),
+                Stop(),
+            ]
+        )
+        cyclic_dict = Pickled(
+            [
+                Proto(2),
+                EmptyDict(),
+                Memoize(),
+                ShortBinUnicode("self"),
+                Get(0),
+                SetItem(),
+                Stop(),
+            ]
+        )
+        for pickled in (cyclic_list, cyclic_dict):
+            interpreter = Interpreter(pickled, evidence=True)
+            interpreter.run()
+            # The version DAG is finite even though the rendered AST contains
+            # an ellipsis placeholder for the cycle.
+            self.assertGreater(len(interpreter.evidence.store.nodes), 0)
+            result = check_safety(pickled, evidence=True)
+            encoded = result.to_dict()
+            self.assertIn("findings", encoded)
+
+        # The impossible set-cycle is handled through the normal malformed-input
+        # path; evidence mode must not turn it into an execution/import event.
+        set_cycle = Pickled(
+            [Proto(4), EmptySet(), Memoize(), Mark(), Get(0), AddItems(), Stop()]
+        )
+        self.assertGreater(check_safety(set_cycle, evidence=True).severity, Severity.LIKELY_SAFE)
+
     def test_impossible_cyclic_pickle(self):
         """Test that impossible cyclic structures raise InterpretationError."""
         # Dict with itself as key: d = {}; d[d] = "value"
