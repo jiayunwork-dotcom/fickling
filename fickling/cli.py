@@ -10,7 +10,12 @@ from . import __version__, fickle, tracing
 from .analysis import Severity, check_safety
 from .constants import EXIT_CLEAN, EXIT_ERROR, EXIT_UNSAFE
 from .exception import ResourceExhaustionError
-from .loader import ScanResult, scan_file, scan_zip_archive
+from .loader import (
+    ScanResult,
+    scan_file,
+    scan_shared_memo_stream,
+    scan_zip_archive,
+)
 
 HF_RAW_PICKLE_EXTENSIONS = frozenset({".bin", ".pkl", ".pickle"})
 HF_ZIP_PICKLE_EXTENSIONS = frozenset({".pt", ".pth"})
@@ -265,6 +270,34 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     parser.add_argument(
+        "--shared-memo",
+        "--shared-memo-stream",
+        dest="shared_memo",
+        action="store_true",
+        help=(
+            "interpret concatenated STOP-delimited pickles as consecutive "
+            "loads from one Unpickler, preserving PUT/GET/MEMOIZE state across segments"
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        "--scan-mode",
+        "--memo-mode",
+        "--memo",
+        dest="scan_mode",
+        choices=(
+            "independent",
+            "shared-memo",
+            "shared_memo",
+            "shared-memo-stream",
+            "shared_memo_stream",
+            "shared",
+        ),
+        default="independent",
+        help="segment scanning mode (default: independent STOP-delimited pickles)",
+    )
+
+    parser.add_argument(
         "--trace",
         "-t",
         action="store_true",
@@ -297,6 +330,15 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv[1:])
 
+    if args.scan_mode in {
+        "shared-memo",
+        "shared_memo",
+        "shared-memo-stream",
+        "shared_memo_stream",
+        "shared",
+    }:
+        args.shared_memo = True
+
     if args.version:
         if sys.stdout.isatty():
             print(f"fickling version {__version__}")
@@ -314,6 +356,11 @@ def main(argv: list[str] | None = None) -> int:
             print_results=args.print_results,
         )
 
+    if args.shared_memo and not args.inject and args.create is None:
+        # The shared-memo mode is a scanning mode; make `fickling --shared-memo
+        # file.pkl` equivalent to explicitly adding --check-safety.
+        args.check_safety = True
+
     if args.create is None:
         if args.PICKLE_FILE == "-":
             if hasattr(sys.stdin, "buffer") and sys.stdin.buffer is not None:
@@ -323,6 +370,44 @@ def main(argv: list[str] | None = None) -> int:
         else:
             file = open(args.PICKLE_FILE, "rb")
         try:
+            if args.check_safety and args.shared_memo:
+                if args.PICKLE_FILE == "-":
+                    scan_result = scan_shared_memo_stream(
+                        file.read(),
+                        graceful=True,
+                        json_output_path=args.json_output,
+                        evidence=args.evidence,
+                    )
+                else:
+                    scan_result = scan_file(
+                        args.PICKLE_FILE,
+                        graceful=True,
+                        json_output_path=args.json_output,
+                        shared_memo=True,
+                        evidence=args.evidence,
+                    )
+                if args.print_results:
+                    for index, safety_results in enumerate(scan_result.results):
+                        report = safety_results.to_string()
+                        if report:
+                            print(f"[segment {index}] {report}")
+                        if args.evidence:
+                            print(json.dumps(safety_results.to_dict(), indent=2))
+                    for error in scan_result.errors:
+                        sys.stderr.write(f"{error}\n")
+                    if not scan_result.stream_complete:
+                        sys.stderr.write(
+                            "Warning: stream was not fully analyzed; do not treat this input as safe.\n"
+                        )
+                    elif not scan_result.is_safe:
+                        sys.stderr.write(
+                            "Warning: Fickling detected that the pickle stream may be unsafe.\n\n"
+                            "Do not unpickle this file if it is from an untrusted source!\n\n"
+                        )
+                if scan_result.errors:
+                    return EXIT_ERROR
+                return EXIT_CLEAN if scan_result.is_safe else EXIT_UNSAFE
+
             stacked_pickled = fickle.StackedPickle.load(file, fail_on_decode_error=False)
         except fickle.PickleDecodeError as e:
             sys.stderr.write(f"Fickling failed to parse this pickle file. Error: {e!s}\n")

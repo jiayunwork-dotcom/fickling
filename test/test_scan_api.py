@@ -7,8 +7,9 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from fickling import fickle as op
 from fickling.analysis import Severity
-from fickling.fickle import PickleDecodeError
+from fickling.fickle import InterpretationError, Pickled, PickleDecodeError
 from fickling.loader import RelaxedZipFile, ScanResult, scan_file, scan_zip_archive
 
 
@@ -279,3 +280,43 @@ class TestRelaxedZipFile(unittest.TestCase):
                 self.assertEqual(data, content)
         finally:
             Path(zip_path).unlink()
+
+
+class TestSharedMemoScanErrors(unittest.TestCase):
+    @staticmethod
+    def _write(data: bytes) -> str:
+        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as f:
+            f.write(data)
+            return f.name
+
+    def test_decode_failure_stops_after_completed_segments(self):
+        path = self._write(pickle.dumps([1, 2, 3]) + b"\x00\x01\x02corrupt-tail")
+        try:
+            result = scan_file(path, graceful=True, shared_memo=True)
+            self.assertIsInstance(result, ScanResult)
+            self.assertEqual(result.mode, "shared_memo")
+            self.assertFalse(result.stream_complete)
+            self.assertFalse(result)
+            self.assertEqual(len(result.results), 1)
+            self.assertGreaterEqual(result.severity, Severity.SUSPICIOUS)
+            self.assertTrue(result.errors)
+            self.assertIn("not fully analyzed", result.errors[0])
+            with self.assertRaises(PickleDecodeError):
+                scan_file(path, graceful=False, shared_memo=True)
+        finally:
+            Path(path).unlink()
+
+    def test_interpretation_failure_stops_after_completed_segments(self):
+        good = Pickled([op.ShortBinUnicode("completed"), op.Stop()]).dumps()
+        bad = Pickled([op.Proto(4), op.BinGet(99), op.Stop()]).dumps()
+        path = self._write(good + bad)
+        try:
+            result = scan_file(path, graceful=True, shared_memo=True)
+            self.assertFalse(result.stream_complete)
+            self.assertEqual(len(result.results), 1)
+            self.assertGreaterEqual(result.severity, Severity.LIKELY_UNSAFE)
+            self.assertIn("Interpretation error", result.errors[0])
+            with self.assertRaises(InterpretationError):
+                scan_file(path, graceful=False, shared_memo=True)
+        finally:
+            Path(path).unlink()

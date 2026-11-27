@@ -1650,10 +1650,21 @@ class Interpreter:
         evidence: bool | EvidenceTracker = False,
         source_evidence: bool | EvidenceTracker | None = None,
         provenance: bool | EvidenceTracker | None = None,
+        memory: dict[int, ast.expr] | None = None,
+        memo: dict[int, ast.expr] | None = None,
+        shared_state: SharedMemoState | None = None,
+        shared_memo_state: SharedMemoState | None = None,
+        memo_state: SharedMemoState | None = None,
     ):
         evidence = evidence or source_evidence or provenance
         self.pickled: Pickled = pickled
-        self.memory: dict[int, ast.expr] = {}
+        self.shared_state = shared_state or shared_memo_state or memo_state
+        memory = memory if memory is not None else memo
+        if memory is None and self.shared_state is not None:
+            memory = self.shared_state.memo
+        # A caller can supply a shared memo mapping.  This is how several STOP
+        # delimited loads from one Unpickler preserve PUT/MEMOIZE state.
+        self.memory: dict[int, ast.expr] = {} if memory is None else memory
         self.stack: Stack[ast.expr | MarkObject] = Stack()
         self.module_body: ModuleBody = ModuleBody(self)
         self.result_variable: str = result_variable
@@ -1753,6 +1764,8 @@ class Interpreter:
             self.evidence.begin_opcode(opcode_index)
         body_len_before = len(self.module_body)
         opcode.run(self)
+        if self.shared_state is not None:
+            self.annotate_global_target(opcode)
         if self.evidence is not None:
             self._record_evidence_after_opcode(opcode, opcode_index, body_len_before)
         self._check_limits()
@@ -2052,6 +2065,12 @@ class Interpreter:
             )
         if len(self.memory) > self.limits.max_memo_size:
             raise ResourceExhaustionError("memo_size", self.limits.max_memo_size, len(self.memory))
+        if self.shared_state is not None:
+            total_opcodes = self.shared_state.total_opcodes + self._opcode_count
+            if total_opcodes > self.limits.max_opcodes:
+                raise ResourceExhaustionError(
+                    "opcodes", self.limits.max_opcodes, total_opcodes
+                )
         # Check for suspicious GET/PUT ratio (expansion attack indicator)
         if self._put_count > 0:
             ratio = self._get_count / self._put_count
@@ -2061,17 +2080,122 @@ class Interpreter:
     def track_get(self) -> None:
         """Track a GET operation for DoS protection."""
         self._get_count += 1
+        if self.shared_state is not None:
+            self.shared_state.get_count += 1
 
     def track_put(self) -> None:
         """Track a PUT operation for DoS protection."""
         self._put_count += 1
+        if self.shared_state is not None:
+            self.shared_state.put_count += 1
+
+    def handle_missing_memo_key(self, key: int | str):
+        """Return the symbolic value for a missing memo key.
+
+        The default analyzer is deliberately permissive with malformed pickles
+        and continues with ``None``.  Explicit shared-state streams override
+        this so a failed segment cannot leave callers reasoning from incomplete
+        state.
+        """
+        if self.shared_state is not None:
+            raise InterpretationError(
+                f"GET references non-existent shared memo key {key}"
+            )
+        sys.stderr.write(
+            f"Warning: malformed pickle file. GET references non-existent memo key {key}; "
+            f"using placeholder None value to continue analysis\n"
+        )
+        return ast.Constant(value=None)
+
+    def load_memo_value(self, key: int | str):
+        try:
+            return self.memory[key]
+        except KeyError:
+            return self.handle_missing_memo_key(key)
+
+    def set_item(self, pydict: ast.expr, key: ast.expr, value: ast.expr) -> ast.expr:
+        """Lower SETITEM while preserving the historical AST shape."""
+        if isinstance(pydict, ast.Dict) and (
+            self.shared_state is not None or not pydict.keys
+        ):
+            # Mutate the existing AST node instead of replacing it.  In shared
+            # mode the object may have accumulated keys across segments and may
+            # be referenced by memo aliases.
+            pydict.keys.append(key)
+            pydict.values.append(value)
+            return pydict
+        dict_name = self.new_variable(pydict)
+        assignment = ast.Assign(
+            [ast.Subscript(ast.Name(dict_name, ast.Load()), key, ast.Store())],
+            value,
+        )
+        self.module_body.append(assignment)
+        return ast.Name(dict_name, ast.Load())
+
+    def set_items(
+        self,
+        pydict: ast.expr,
+        keys: list[ast.expr | None],
+        values: list[ast.expr],
+    ) -> ast.expr:
+        """Lower SETITEMS while preserving memo object identity."""
+        if isinstance(pydict, ast.Dict) and (
+            self.shared_state is not None or not pydict.keys
+        ):
+            pydict.keys.extend(keys)
+            pydict.values.extend(values)
+            return pydict
+        dict_name = self.new_variable(pydict)
+        update_dict = ast.Dict(keys=keys, values=values)
+        self.module_body.append(
+            ast.Expr(
+                ast.Call(
+                    ast.Attribute(ast.Name(dict_name, ast.Load()), "update"),
+                    [update_dict],
+                    [],
+                )
+            )
+        )
+        return ast.Name(dict_name, ast.Load())
 
     def new_variable(self, value: ast.expr, name: str | None = None) -> str:
+        generated_name = name is None
         if name is None:
             name = f"_var{self._var_counter}"
             self._var_counter += 1
         self.module_body.append(ast.Assign([ast.Name(name, ast.Store())], value))
+        if self.shared_state is not None and generated_name:
+            target = getattr(value, CALLABLE_TARGET_ATTR, None)
+            if target is not None:
+                self.shared_state.targets_by_name[name] = target
+            replacement = ast.Name(name, ast.Load())
+            if target is not None:
+                setattr(replacement, CALLABLE_TARGET_ATTR, target)
+            replace_object = getattr(self.shared_state.memo, "replace_object", None)
+            if replace_object is not None:
+                replace_object(value, replacement)
         return name
+
+    def annotate_global_target(self, opcode: Opcode) -> None:
+        """Attach a resolvable module/name target to a fresh GLOBAL value."""
+        if not isinstance(opcode, Global | StackGlobal) or not self.stack:
+            return
+        module: str | None = None
+        attr: str | None = None
+        if isinstance(opcode, Global):
+            module = opcode.module
+            attr = opcode.attr
+        else:
+            # StackGlobal appends exactly one ImportFrom immediately before
+            # pushing the Name; using it avoids reparsing its stack operands.
+            for statement in reversed(self.module_body):
+                if isinstance(statement, ast.ImportFrom):
+                    module = statement.module
+                    if statement.names:
+                        attr = statement.names[-1].name
+                    break
+        if module and attr:
+            setattr(self.stack[-1], CALLABLE_TARGET_ATTR, (module, attr))
 
     @staticmethod
     def interpret(pickled: Pickled) -> ast.Module:
@@ -2079,6 +2203,127 @@ class Interpreter:
 
     def __str__(self):
         return ast.dump(self.to_ast())
+
+
+CALLABLE_TARGET_ATTR = "_fickling_callable_target"
+CallableTarget = tuple[str, str]
+
+
+class SharedMemo(dict[int, ast.expr]):
+    """Memo dictionary with an object-identity index used for alias updates.
+
+    Pickle memo slots are explicit roots: once a key has been PUT/MEMOIZEd, a
+    later GET can address it until that key is overwritten.  We therefore do
+    not evict slots merely because they are old.  The identity index lets a
+    materialized mutable AST value update every memo slot aliasing that exact
+    symbolic object without scanning/copying the complete history.
+    """
+
+    def __init__(self, state: SharedMemoState):
+        super().__init__()
+        self.state = state
+
+    def __setitem__(self, key: int, value: ast.expr) -> None:
+        if key in self:
+            old = dict.__getitem__(self, key)
+            keys = self.state.identity_keys.get(id(old))
+            if keys is not None:
+                keys.discard(key)
+                if not keys:
+                    self.state.identity_keys.pop(id(old), None)
+        super().__setitem__(key, value)
+        self.state.identity_keys.setdefault(id(value), set()).add(key)
+
+    def replace_object(self, old: ast.expr, new: ast.expr) -> None:
+        """Point every memo alias of ``old`` at ``new``."""
+        keys = self.state.identity_keys.pop(id(old), set())
+        for key in keys:
+            dict.__setitem__(self, key, new)
+        if keys:
+            self.state.identity_keys[id(new)] = set(keys)
+
+
+class SharedMemoState:
+    """Persistent Unpickler memo and compact cross-segment semantic state.
+
+    Segment ASTs/reports are retained by their scan results, but this object
+    never stores a list of prior interpreters or copies of prior modules.  Its
+    dominant store is the same memo dictionary CPython keeps for one
+    Unpickler.  ``targets_by_name`` is auxiliary resolution data for symbolic
+    variable names introduced by Fickling and grows only with generated names.
+    """
+
+    def __init__(self, limits: InterpreterLimits | None = None):
+        self.memo = SharedMemo(self)
+        self.identity_keys: dict[int, set[int]] = {}
+        self.targets_by_name: dict[str, CallableTarget] = {}
+        self.next_variable_id = 0
+        self.segments_completed = 0
+        self.total_opcodes = 0
+        self.get_count = 0
+        self.put_count = 0
+        self.limits = limits or DEFAULT_INTERPRETER_LIMITS
+
+    def interpreter(self, pickled: Pickled, **kwargs) -> SharedMemoInterpreter:
+        kwargs.setdefault("first_variable_id", self.next_variable_id)
+        kwargs.setdefault("limits", self.limits)
+        return SharedMemoInterpreter(pickled, shared_state=self, **kwargs)
+
+    def size_report(self) -> dict[str, int]:
+        """Return O(1)-accessible store sizes for growth comparisons."""
+        return {
+            "memo_entries": len(self.memo),
+            "memo_size": len(self.memo),
+            "identity_groups": len(self.identity_keys),
+            "named_targets": len(self.targets_by_name),
+            "auxiliary_targets": len(self.targets_by_name),
+            "variable_ids": self.next_variable_id,
+            "segments_completed": self.segments_completed,
+            "segments": self.segments_completed,
+            "total_opcodes": self.total_opcodes,
+            "get_count": self.get_count,
+            "put_count": self.put_count,
+        }
+
+    def collect_auxiliary_state(self) -> int:
+        """Drop variable targets that are no longer memo-reachable.
+
+        Explicit memo entries are never collected here because future GET/PUT
+        IDs remain part of the pickle protocol.  Returns the number of removed
+        auxiliary target entries.
+        """
+        live_names: set[str] = set()
+        for value in self.memo.values():
+            if isinstance(value, ast.Name):
+                live_names.add(value.id)
+        dead = [name for name in self.targets_by_name if name not in live_names]
+        for name in dead:
+            self.targets_by_name.pop(name, None)
+        return len(dead)
+
+
+class SharedMemoInterpreter(Interpreter):
+    """Interpret STOP-delimited loads while preserving one Unpickler memo."""
+
+    def __init__(
+        self,
+        pickled: Pickled,
+        shared_state: SharedMemoState | None = None,
+        state: SharedMemoState | None = None,
+        memo_state: SharedMemoState | None = None,
+        **kwargs,
+    ):
+        shared_state = shared_state or state or memo_state or SharedMemoState()
+        kwargs.setdefault("memory", shared_state.memo)
+        super().__init__(pickled, shared_state=shared_state, **kwargs)
+        # The state owns the memo; keep the same object even if a caller passed
+        # a different mapping through kwargs (none of the scan paths do).
+        self.memory = shared_state.memo
+
+
+# Concise public aliases for callers and tests discovering the shared API.
+MemoState = SharedMemoState
+SharedMemoStreamInterpreter = SharedMemoInterpreter
 
 
 class Proto(NoOp):
@@ -2593,14 +2838,7 @@ class BinGet(Opcode):
 
     def run(self, interpreter: Interpreter):
         interpreter.track_get()
-        if self.arg not in interpreter.memory:
-            sys.stderr.write(
-                f"Warning: malformed pickle file. BINGET references non-existent memo key {self.arg}; "
-                f"using placeholder None value to continue analysis\n"
-            )
-            interpreter.stack.append(ast.Constant(value=None))
-        else:
-            interpreter.stack.append(interpreter.memory[self.arg])
+        interpreter.stack.append(interpreter.load_memo_value(self.arg))
 
     def encode_body(self):
         assert self.arg <= 255, "BINGET only supports 1-byte memo indexing"
@@ -2612,14 +2850,7 @@ class LongBinGet(Opcode):
 
     def run(self, interpreter: Interpreter):
         interpreter.track_get()
-        if self.arg not in interpreter.memory:
-            sys.stderr.write(
-                f"Warning: malformed pickle file. LONG_BINGET references non-existent memo key {self.arg}; "
-                f"using placeholder None value to continue analysis\n"
-            )
-            interpreter.stack.append(ast.Constant(value=None))
-        else:
-            interpreter.stack.append(interpreter.memory[self.arg])
+        interpreter.stack.append(interpreter.load_memo_value(self.arg))
 
 
 class Get(Opcode):
@@ -2631,14 +2862,7 @@ class Get(Opcode):
 
     def run(self, interpreter: Interpreter):
         interpreter.track_get()
-        if self.memo_id not in interpreter.memory:
-            sys.stderr.write(
-                f"Warning: malformed pickle file. BINGET references non-existent memo key {self.memo_id}; "
-                f"using placeholder None value to continue analysis\n"
-            )
-            interpreter.stack.append(ast.Constant(value=None))
-        else:
-            interpreter.stack.append(interpreter.memory[self.memo_id])
+        interpreter.stack.append(interpreter.load_memo_value(self.memo_id))
 
     def encode_body(self) -> bytes:
         return f"{self.memo_id}\n".encode()
@@ -2664,22 +2888,9 @@ class SetItems(StackSliceOpcode):
                 interpreter._has_cycle = True
             update_dict_keys.append(key)
             update_dict_values.append(value)
-        if isinstance(pydict, ast.Dict) and not pydict.keys:
-            # the dict is empty, so add a new one
-            interpreter.stack.append(ast.Dict(keys=update_dict_keys, values=update_dict_values))
-        else:
-            dict_name = interpreter.new_variable(pydict)
-            update_dict = ast.Dict(keys=update_dict_keys, values=update_dict_values)
-            interpreter.module_body.append(
-                ast.Expr(
-                    ast.Call(
-                        ast.Attribute(ast.Name(dict_name, ast.Load()), "update"),
-                        [update_dict],
-                        [],
-                    )
-                )
-            )
-            interpreter.stack.append(ast.Name(dict_name, ast.Load()))
+        interpreter.stack.append(
+            interpreter.set_items(pydict, update_dict_keys, update_dict_values)
+        )
 
 
 class SetItem(Opcode):
@@ -2695,17 +2906,7 @@ class SetItem(Opcode):
         if value is pydict:
             value = ast.Set(elts=[ast.Constant(value=...)])
             interpreter._has_cycle = True
-        if isinstance(pydict, ast.Dict) and not pydict.keys:
-            # the dict is empty, so add a new one
-            interpreter.stack.append(ast.Dict(keys=[key], values=[value]))
-        else:
-            dict_name = interpreter.new_variable(pydict)
-            assignment = ast.Assign(
-                [ast.Subscript(ast.Name(dict_name, ast.Load()), key, ast.Store())],
-                value,
-            )
-            interpreter.module_body.append(assignment)
-            interpreter.stack.append(ast.Name(dict_name, ast.Load()))
+        interpreter.stack.append(interpreter.set_item(pydict, key, value))
 
 
 class Stop(Opcode):
@@ -2956,17 +3157,34 @@ class StackedPickle(PickledSequence):
         return len(self.pickled)
 
     @staticmethod
-    def load(pickled: Buffer | BinaryIO, fail_on_decode_error: bool = True) -> StackedPickle:
-        pickled = Pickled.make_stream(pickled)
-        pickles: List[Pickled] = []
+    def iter_segments(
+        pickled: Buffer | BinaryIO, fail_on_decode_error: bool = True
+    ) -> Iterator[Pickled]:
+        """Yield STOP-delimited pickle segments lazily.
+
+        Unlike :meth:`load`, parsing/interpretation of a later segment can be
+        abandoned while retaining the segments already yielded.  The position
+        in ``pickled`` is advanced by each yielded segment.
+        """
+        stream = Pickled.make_stream(pickled)
         while True:
-            try:
-                p = Pickled.load(pickled, fail_on_decode_error=fail_on_decode_error)
-                if len(p) == 0:
-                    break
-                pickles.append(p)
-            except EmptyPickleError:
+            p = Pickled.load(stream, fail_on_decode_error=fail_on_decode_error)
+            if len(p) == 0:
                 break
+            yield p
+
+    @staticmethod
+    def load(pickled: Buffer | BinaryIO, fail_on_decode_error: bool = True) -> StackedPickle:
+        pickles: List[Pickled] = []
+        try:
+            for p in StackedPickle.iter_segments(
+                pickled, fail_on_decode_error=fail_on_decode_error
+            ):
+                pickles.append(p)
+        except EmptyPickleError:
+            # Historical StackedPickle behavior treats an undecodable empty or
+            # trailing opcode sequence as the end of the stacked stream.
+            pass
         if not pickles:
             raise EmptyPickleError("No pickle files detected")
         return StackedPickle(pickles)

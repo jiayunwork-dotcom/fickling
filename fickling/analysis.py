@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 from abc import ABC, abstractmethod
 from ast import Import, ImportFrom, unparse
@@ -11,9 +12,11 @@ from typing import ClassVar
 from fickling.evidence import EvidenceTracker, SourceRange, get_occurrence_id
 from fickling.exception import ResourceExhaustionError
 from fickling.fickle import (
-    ASTProperties,
     BUILTIN_MODULE_NAMES,
+    CALLABLE_TARGET_ATTR,
     SAFE_BUILTINS,
+    UNSAFE_IMPORTS,
+    ASTProperties,
     BinGet,
     BinPut,
     Dup,
@@ -26,6 +29,8 @@ from fickling.fickle import (
     Pickled,
     Proto,
     Put,
+    _is_unsafe_global,
+    import_name_components,
 )
 
 # Calls that are almost never legitimate in a pickle. These are matched against the
@@ -46,9 +51,24 @@ class AnalyzerMeta(type):
 
 
 class AnalysisContext:
-    def __init__(self, pickled: Pickled, evidence: bool = False):
+    def __init__(
+        self,
+        pickled: Pickled,
+        evidence: bool = False,
+        shared_memo_state=None,
+        interpreter=None,
+        shared_state=None,
+        memo_state=None,
+    ):
         self.pickled: Pickled = pickled
         self.evidence_enabled: bool = evidence
+        self.shared_memo_state = (
+            shared_memo_state
+            or shared_state
+            or memo_state
+            or getattr(pickled, "_fickling_shared_memo_state", None)
+        )
+        self.interpreter = interpreter
         self.evidence: EvidenceTracker | None = None
         self._evidence_properties: ASTProperties | None = None
         self.reported_shortened_code: set[object] = set()
@@ -68,6 +88,13 @@ class AnalysisContext:
         if self._evidence_properties is not None:
             return self._evidence_properties
         if self.evidence_enabled:
+            shared_evidence = getattr(self.interpreter, "evidence", None)
+            if shared_evidence is not None:
+                self.evidence = shared_evidence
+                properties = ASTProperties()
+                properties.visit(self.pickled.ast)
+                self._evidence_properties = properties
+                return properties
             try:
                 interpreter = self.pickled.run_evidence_interpreter()
                 self.evidence = interpreter.evidence
@@ -202,9 +229,25 @@ class Analyzer(metaclass=AnalyzerMeta):
         self.analyses: tuple[Analysis, ...] = tuple(analyses)
         self.evidence: bool = evidence
 
-    def analyze(self, pickled: Pickled, evidence: bool | None = None) -> AnalysisResults:
+    def analyze(
+        self,
+        pickled: Pickled,
+        evidence: bool | None = None,
+        shared_memo_state=None,
+        interpreter=None,
+        shared_state=None,
+        memo_state=None,
+        memo=None,
+        shared_memo=None,
+    ) -> AnalysisResults:
         enabled = self.evidence if evidence is None else evidence
-        context = AnalysisContext(pickled=pickled, evidence=enabled)
+        state = shared_memo_state or shared_state or memo_state or memo or shared_memo
+        context = AnalysisContext(
+            pickled=pickled,
+            evidence=enabled,
+            shared_memo_state=state,
+            interpreter=interpreter,
+        )
         for a in self.analyses:
             context.analyze(a)
         return context.results
@@ -575,10 +618,64 @@ class BadCalls(Analysis):
                 )
 
 
+def shared_call_target(node: ast.Call, context: AnalysisContext) -> tuple[str, str] | None:
+    """Resolve a callable inherited through the shared Unpickler memo."""
+    target = getattr(node.func, CALLABLE_TARGET_ATTR, None)
+    if target is not None:
+        return target
+    state = context.shared_memo_state
+    if state is not None and isinstance(node.func, ast.Name):
+        return state.targets_by_name.get(node.func.id)
+    return None
+
+
+def classify_shared_call_target(target: tuple[str, str]) -> str:
+    """Classify an inherited ``(module, qualified_name)`` callable.
+
+    Returns ``"unsafe"``, ``"safe"``, or ``"unknown"``.  Unknown callables keep
+    the existing conservative arbitrary-call warning.
+    """
+    module, name = target
+    if module in BUILTIN_MODULE_NAMES and name in SAFE_BUILTINS:
+        return "safe"
+    synthetic_import = ast.ImportFrom(module=module, names=[ast.alias(name)], level=0)
+    if any(component in UNSAFE_IMPORTS for component in import_name_components(synthetic_import)):
+        return "unsafe"
+    if _is_unsafe_global(module, name):
+        return "unsafe"
+
+    properties = ASTProperties()
+    properties._process_import(synthetic_import)
+    if name in properties.likely_safe_imports:
+        return "safe"
+    return "unknown"
+
+
 class OvertlyBadEvals(Analysis):
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
         properties = context.properties
         for node in properties.non_setstate_calls:
+            shared_target = shared_call_target(node, context)
+            if shared_target is not None:
+                target_class = classify_shared_call_target(shared_target)
+                if target_class == "safe":
+                    continue
+                if target_class == "unsafe":
+                    shortened = context.shorten_code(node)
+                    occurrence = context.occurrence_key(node)
+                    if context.mark_reported(
+                        f"shared-target:{shared_target[0]}.{shared_target[1]}", occurrence
+                    ):
+                        yield context.make_result(
+                            Severity.OVERTLY_MALICIOUS,
+                            f"Call to inherited unsafe callable "
+                            f"`{shared_target[0]}.{shared_target[1]}` via `{shortened}` "
+                            f"can execute arbitrary code",
+                            "OvertlyBadEval",
+                            trigger=f"{shared_target[0]}.{shared_target[1]}",
+                            node=node,
+                        )
+                    continue
             if (
                 hasattr(node.func, "id")
                 and node.func.id in properties.likely_safe_imports
@@ -631,7 +728,9 @@ class UnsafeImports(Analysis):
 
 class UnusedVariables(Analysis):
     def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
-        interpreter = Interpreter(context.pickled)
+        interpreter = context.interpreter
+        if interpreter is None:
+            interpreter = Interpreter(context.pickled)
         try:
             unused = interpreter.unused_assignments()
         except (InterpretationError, ResourceExhaustionError):
@@ -872,6 +971,12 @@ def check_safety(
     source_evidence: bool | None = None,
     provenance: bool | None = None,
     include_evidence: bool | None = None,
+    shared_memo_state=None,
+    interpreter=None,
+    shared_state=None,
+    memo_state=None,
+    memo=None,
+    shared_memo=None,
 ) -> AnalysisResults:
     evidence_enabled = evidence or bool(
         source_evidence or provenance or include_evidence
@@ -883,7 +988,13 @@ def check_safety(
             else Analyzer.default_instance
         )
 
-    results = analyzer.analyze(pickled, evidence=True if evidence_enabled else None)
+    state = shared_memo_state or shared_state or memo_state or memo or shared_memo
+    results = analyzer.analyze(
+        pickled,
+        evidence=True if evidence_enabled else None,
+        shared_memo_state=state,
+        interpreter=interpreter,
+    )
 
     if json_output_path:
         severity_data = results.to_dict(verbosity)
