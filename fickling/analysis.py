@@ -204,6 +204,9 @@ class Analyzer(metaclass=AnalyzerMeta):
 
     def analyze(self, pickled: Pickled, evidence: bool | None = None) -> AnalysisResults:
         enabled = self.evidence if evidence is None else evidence
+        # A Pickled instance reused across a copyreg registry change must not be
+        # judged on identities bound by an earlier check.
+        pickled.refresh_extension_identities_if_stale()
         context = AnalysisContext(pickled=pickled, evidence=enabled)
         for a in self.analyses:
             context.analyze(a)
@@ -392,11 +395,48 @@ class InterpretationErrorAnalysis(Analysis):
         # Access ast to trigger interpretation and set has_interpretation_error if needed
         _ = context.pickled.ast
         if context.pickled.has_interpretation_error:
+            message = (
+                "The pickle file has malformed opcode sequences. "
+                "It is either corrupted or attempting to bypass the pickle security analysis"
+            )
+            if context.pickled._interpretation_error_message:
+                message = (
+                    f"{message}. Underlying error: "
+                    f"{context.pickled._interpretation_error_message}"
+                )
             yield AnalysisResult(
                 Severity.LIKELY_UNSAFE,
-                "The pickle file has malformed opcode sequences. "
-                "It is either corrupted or attempting to bypass the pickle security analysis",
+                message,
             )
+
+
+class ExtensionReferenceAnalysis(Analysis):
+    """Report EXT1/EXT2/EXT4 opcodes whose object identity cannot be established.
+
+    Resolvable EXT opcodes lower to the same ``from module import name`` AST as
+    GLOBAL, so the regular import analyses already give them the exact same
+    severity as their GLOBAL encoding.  What remains here is the failure path:
+    an unregistered, illegal, or unconfirmable extension must be an explicit
+    rejection carrying the extension code and the reason, never a silent
+    fallback to "safe" and never a swallowed interpretation exception.
+    """
+
+    def analyze(self, context: AnalysisContext) -> Iterator[AnalysisResult]:
+        pickled = context.pickled
+        # Force interpretation so extension_bindings/extension_errors are populated.
+        _ = pickled.ast
+        for code, reason in sorted(pickled.extension_errors.items()):
+            yield AnalysisResult(
+                Severity.LIKELY_UNSAFE,
+                f"EXT opcode references extension code {code} which must be rejected: {reason}",
+                "ExtensionReferenceAnalysis",
+                trigger=str(code),
+            )
+        # Note: registry/cache *drift* after this check is deliberately not
+        # assessed here.  A code being registered, rebound or cached later is a
+        # legitimate event and must not make this static verdict unsafe; the
+        # loader re-verifies the bound identities immediately before unpickling
+        # (Pickled.extension_drift) and rejects if the checked object changed.
 
 
 class ResourceExhaustionAnalysis(Analysis):

@@ -52,10 +52,26 @@ def load(
     pickled_data = Pickled.load(file, fail_on_decode_error=False)
     result = check_safety(pickled=pickled_data, json_output_path=json_output_path)
     if result.severity <= max_acceptable_severity and not pickled_data.has_invalid_opcode:
+        # TOCTOU barrier for EXT opcodes: re-verify that the copyreg registry and
+        # the extension cache still describe the exact objects that were checked,
+        # and then unpickle a rewritten stream in which every checked EXT opcode
+        # is pinned to its resolved GLOBAL identity.  A table mutation in another
+        # thread therefore cannot make this load a different object, and the
+        # process-wide tables are never cleared or replaced.
+        drift = pickled_data.extension_drift()
+        if drift:
+            raise UnsafeFileError(
+                file,
+                {
+                    "severity": "LIKELY_UNSAFE",
+                    "analysis": "Extension identity changed between analysis and deserialization",
+                    "extension_drift": drift,
+                },
+            )
         # We don't do pickle.load(file) because it could allow for a race
         # condition where the file we check is not the same that gets
         # loaded after the analysis.
-        return _original_pickle_loads(pickled_data.dumps(), *args, **kwargs)
+        return _original_pickle_loads(pickled_data.checked_dumps(), *args, **kwargs)
     if pickled_data.has_invalid_opcode:
         raise UnsafeFileError(
             file,

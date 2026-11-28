@@ -28,6 +28,14 @@ from fickling.evidence import (
     attach_source_ref,
 )
 from fickling.exception import ExpansionAttackError, ResourceExhaustionError, WrongMethodError
+from fickling.extensions import (
+    ExtensionBinding,
+    ExtensionResolutionError,
+    ExtensionTableSnapshot,
+    resolve_extension,
+    snapshot_extension_tables,
+    verify_extension_bindings,
+)
 
 T = TypeVar("T")
 
@@ -900,6 +908,18 @@ class Pickled(OpcodeSequence):
         self._has_cycles: bool = False
         self._has_interpretation_error: bool = False
         self._has_resource_exhaustion: bool = False
+        # Static EXT opcode resolution state.  The bindings map is keyed by
+        # extension code (one pickle may reference the same code more than once)
+        # and is populated while interpreting.  The snapshot records which
+        # process-wide copyreg tables those identities were read from, so the
+        # loader can re-verify them immediately before unpickling.
+        self.extension_bindings: dict[int, ExtensionBinding] = {}
+        self.extension_snapshot: ExtensionTableSnapshot | None = None
+        # Extension codes whose identity could not be established, with the
+        # rejection reason.  InterpretationErrorAnalysis surfaces these so an
+        # unresolvable EXT can never degrade into a "safe" result.
+        self.extension_errors: dict[int, str] = {}
+        self._interpretation_error_message: str | None = None
 
     def __len__(self) -> int:
         return len(self._opcodes)
@@ -912,8 +932,19 @@ class Pickled(OpcodeSequence):
 
     def insert(self, index: int, opcode: Opcode):
         self._opcodes.insert(index, opcode)
+        self._invalidate_interpretation()
+
+    def _invalidate_interpretation(self) -> None:
+        """Drop cached interpretation and every extension identity derived from it."""
         self._ast = None
         self._properties = None
+        self.extension_bindings = {}
+        self.extension_snapshot = None
+        self.extension_errors = {}
+        self._has_interpretation_error = False
+        self._has_resource_exhaustion = False
+        self._has_cycles = False
+        self._interpretation_error_message = None
 
     def _is_constant_type(self, obj: Any) -> bool:
         return isinstance(obj, int | float | str | bytes)
@@ -1181,13 +1212,11 @@ class Pickled(OpcodeSequence):
 
     def __setitem__(self, index: int | slice, item: Opcode | Iterable[Opcode]):
         self._opcodes[index] = item
-        self._ast = None
-        self._properties = None
+        self._invalidate_interpretation()
 
     def __delitem__(self, index: int):
         del self._opcodes[index]
-        self._ast = None
-        self._properties = None
+        self._invalidate_interpretation()
 
     def _reframed_opcodes(self) -> Iterator[bytes]:
         """Yield the serialization of each opcode, recomputing FRAME lengths as needed.
@@ -1246,6 +1275,59 @@ class Pickled(OpcodeSequence):
         for chunk in self._output_chunks(reframe):
             b.extend(chunk)
         return bytes(b)
+
+    def checked_dumps(self) -> bytes:
+        """Serialize for a security-checked load, pinning EXT opcodes to GLOBAL.
+
+        Every successfully resolved EXT1/EXT2/EXT4 opcode is replaced by the
+        ``GLOBAL module qualified_name`` byte sequence that denotes the exact
+        identity established during the static check.  The unpickler therefore
+        never re-consults the mutable ``copyreg`` registry/cache for those
+        opcodes: a table change between analysis and deserialization cannot make
+        this load a different object than the one that was checked.  When the
+        pickle contains no extension opcodes this is byte-identical to
+        ``dumps()``.
+        """
+        if not self.has_extensions():
+            return self.dumps()
+        b = bytearray()
+        for chunk in self._checked_chunks():
+            b.extend(chunk)
+        return bytes(b)
+
+    def _checked_chunks(self) -> Iterator[bytes]:
+        """Like ``_reframed_opcodes`` but with checked EXT opcodes rewritten."""
+        opcodes = self._opcodes
+        i = 0
+        while i < len(opcodes):
+            opcode = opcodes[i]
+            if not isinstance(opcode, Frame) or opcode.pos is None or opcode.arg is None:
+                yield self._checked_opcode_bytes(opcode)
+                i += 1
+                continue
+            frame_end = opcode.pos + len(opcode.data) + opcode.arg
+            body: list[bytes] = []
+            j = i + 1
+            while j < len(opcodes):
+                member = opcodes[j]
+                if member.pos is not None and member.pos >= frame_end:
+                    break
+                body.append(self._checked_opcode_bytes(member))
+                j += 1
+            yield Frame.create(sum(len(chunk) for chunk in body)).data
+            yield from body
+            i = j
+
+    def _checked_opcode_bytes(self, opcode: Opcode) -> bytes:
+        if isinstance(opcode, Ext1):
+            binding = self.extension_bindings.get(opcode.extension_code)
+            if binding is None:
+                # Unresolvable opcodes never reach a real load (analysis rejects
+                # them); emit the original bytes rather than fabricating an
+                # identity so the failure mode stays the same as before.
+                return opcode.data
+            return Global.create(binding.module, binding.qualified_name).encode()
+        return opcode.data
 
     def dump(self, file: BinaryIO, reframe: bool = True):
         """Serialize the opcode sequence to `file`. See `dumps()` for `reframe`."""
@@ -1487,6 +1569,58 @@ on the Pickled object instead"""
             if _has_private_stdlib_import(node):
                 yield node
 
+    def record_extension_error(self, error: ExtensionResolutionError) -> None:
+        """Record an unresolvable EXT opcode; the first reason per code is kept."""
+        self.extension_errors.setdefault(error.code, error.reason)
+
+    def extension_drift(self) -> list[str]:
+        """Re-check the process-wide copyreg tables against the checked identities.
+
+        Returns human-readable drift findings (empty means the identities bound
+        during the last interpretation are still in force, or the pickle carries
+        no resolvable extensions).  Read-only: the registry and the extension
+        cache are never modified.
+        """
+        if not self.extension_bindings or self.extension_snapshot is None:
+            return []
+        return [
+            str(item)
+            for item in verify_extension_bindings(self.extension_bindings, self.extension_snapshot)
+        ]
+
+    def refresh_extension_identities_if_stale(self) -> bool:
+        """Re-resolve EXT opcodes when the copyreg tables changed since the last check.
+
+        Returns True when a fresh interpretation was performed.  This guarantees
+        that one :class:`Pickled` instance checked twice across a registry change
+        never keeps serving the identities bound during the first check: a stale
+        cached AST is discarded and rebuilt from the current tables, with the new
+        rejection reasons recorded when an extension can no longer be resolved.
+        Read-only with respect to the process-wide tables.
+        """
+        if not self.has_extensions() or self._ast is None:
+            return False
+        if not self.extension_drift():
+            return False
+        self._invalidate_interpretation()
+        # Reinterpret with the current tables; failures are recorded and routed
+        # through InterpretationErrorAnalysis/ExtensionReferenceAnalysis.
+        try:
+            interpreter = Interpreter(self)
+            self._ast = interpreter.to_ast()
+            self._has_cycles = interpreter._has_cycle
+        except InterpretationError as error:
+            self._has_interpretation_error = True
+            self._interpretation_error_message = str(error)
+            self._ast = ast.Module(body=[], type_ignores=[])
+        except ResourceExhaustionError:
+            self._has_resource_exhaustion = True
+            self._ast = ast.Module(body=[], type_ignores=[])
+        return True
+
+    def has_extensions(self) -> bool:
+        return any(isinstance(opcode, Ext1 | Ext2 | Ext4) for opcode in self._opcodes)
+
     @property
     def ast(self) -> ast.Module:
         if self._ast is None:
@@ -1496,6 +1630,7 @@ on the Pickled object instead"""
                 self._has_cycles = interpreter._has_cycle
             except InterpretationError as e:
                 self._has_interpretation_error = True
+                self._interpretation_error_message = str(e)
                 sys.stderr.write(
                     f"Warning: malformed pickle file. {e!s}; "
                     f"returning empty AST to continue analysis\n"
@@ -1951,6 +2086,25 @@ class Interpreter:
                 inputs=(("module", [module_ref]), ("attribute", [attr_ref])),
                 node=import_node,
             )
+        elif isinstance(opcode, Ext1):
+            # EXT resolves to an ImportFrom via the copyreg registry; the only
+            # in-band value is the numeric extension code payload.
+            span = ev.opcode_span(opcode)
+            value_ranges = ev.value_ranges_for(opcode, span)
+            field_id = ev.store.add(
+                "import_field",
+                detail="extension_code",
+                value_ranges=value_ranges,
+                opcode_index=ev._opcode_index,
+                opcode=type(opcode).__name__,
+            )
+            occurrence = ev.record_occurrence(
+                kind="import",
+                opcode=opcode,
+                roots=[field_id],
+                inputs=(("extension_code", [field_id]),),
+                node=import_node,
+            )
         else:
             occurrence = ev.record_occurrence(
                 kind="import", opcode=opcode, roots=[], node=import_node
@@ -2181,53 +2335,39 @@ class StackGlobal(NoOp):
 class Ext1(Opcode):
     name = "EXT1"
 
+    @property
+    def extension_code(self) -> int:
+        return self.arg
+
     def run(self, interpreter: Interpreter):
-        code = self.arg
+        """Resolve the EXT code to the exact object identity it denotes.
 
-        # Generate: import copyreg, sys
+        Resolution is static: ``fickling.extensions`` reads the process-wide
+        copyreg registry and the extension cache without importing the target
+        module or evaluating any of its attributes.  On success the opcode
+        lowers to the same ``from module import name`` AST a GLOBAL opcode would
+        produce, so every downstream import/call analysis treats both encodings
+        identically.  On failure an :class:`InterpretationError` carrying the
+        extension code and reason aborts interpretation; the reason is also
+        recorded on the :class:`Pickled` instance for reporting.
+        """
+        code = self.extension_code
+        pickled = interpreter.pickled
+        if pickled.extension_snapshot is None:
+            pickled.extension_snapshot = snapshot_extension_tables()
+        try:
+            binding = resolve_extension(code)
+        except ExtensionResolutionError as error:
+            pickled.record_extension_error(error)
+            raise InterpretationError(str(error)) from error
+        pickled.extension_bindings[code] = binding
+        # Lower to the exact AST shape GLOBAL/STACK_GLOBAL emit.  Importing the
+        # same qualified name twice is harmless and deduped by the AST visitor.
+        alias = ast.alias(binding.qualified_name)
         interpreter.module_body.append(
-            ast.Import(names=[ast.alias("copyreg", None), ast.alias("sys", None)])
+            ast.ImportFrom(module=binding.module, names=[alias], level=0)
         )
-
-        # Look up (module, name) from _inverted_registry
-        # Generate: _reg_entry = copyreg._inverted_registry.get(code, (None, None))
-        lookup_call = ast.Call(
-            ast.Attribute(
-                ast.Attribute(ast.Name("copyreg", ast.Load()), "_inverted_registry", ast.Load()),
-                "get",
-                ast.Load(),
-            ),
-            [
-                ast.Constant(code),
-                ast.Tuple([ast.Constant(None), ast.Constant(None)], ast.Load()),
-            ],
-            [],
-        )
-        registry_var = interpreter.new_variable(lookup_call)
-
-        # Generate: __import__(_reg_entry[0])
-        import_call = ast.Call(
-            ast.Name("__import__", ast.Load()),
-            [ast.Subscript(ast.Name(registry_var, ast.Load()), ast.Constant(0), ast.Load())],
-            [],
-        )
-        interpreter.module_body.append(ast.Expr(import_call))
-
-        # Generate: var = getattr(sys.modules[_reg_entry[0]], _reg_entry[1])
-        getattr_call = ast.Call(
-            ast.Name("getattr", ast.Load()),
-            [
-                ast.Subscript(
-                    ast.Attribute(ast.Name("sys", ast.Load()), "modules", ast.Load()),
-                    ast.Subscript(ast.Name(registry_var, ast.Load()), ast.Constant(0), ast.Load()),
-                    ast.Load(),
-                ),
-                ast.Subscript(ast.Name(registry_var, ast.Load()), ast.Constant(1), ast.Load()),
-            ],
-            [],
-        )
-        var_name = interpreter.new_variable(getattr_call)
-        interpreter.stack.append(ast.Name(var_name, ast.Load()))
+        interpreter.stack.append(ast.Name(binding.qualified_name, ast.Load()))
 
 
 class Ext2(Ext1):

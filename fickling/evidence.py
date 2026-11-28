@@ -358,6 +358,9 @@ class EvidenceTracker:
         elif opcode_name in {"BININT", "BINFLOAT"}:
             # The numeric payload is the remainder after the opcode byte.
             header = 1
+        elif opcode_name in {"EXT1", "EXT2", "EXT4"}:
+            # The extension code is everything after the one-byte opcode marker.
+            header = 1
         if header:
             value_end = span.end
             if opcode_name in {"BININT1", "BININT2", "BININT", "BINFLOAT"}:
